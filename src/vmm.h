@@ -61,6 +61,18 @@
 #define VMM_PAT_HUGE (1ULL << 12)
 #define VMM_PAT_4K   (1ULL << 7)
 
+/*
+ * Write-combining, for the framebuffer. vmm_init() reprograms PAT entry 1
+ * from write-through to WC before it maps anything, as Linux does, so PWT
+ * alone selects it at either page size, with no PAT bit to place. Nothing
+ * else in the kernel sets PWT without PCD (PCD alone is still UC-, PCD|PWT
+ * still UC). A firmware MTRR of UC over the aperture, which is what a laptop
+ * has, combines with PAT WC to WC; without it every 8-byte store to the
+ * screen is its own uncached bus write.
+ */
+#define VMM_WC       VMM_PWT
+#define VMM_PAT_ENTRY1_WC 0x01ULL   /* the type byte vmm_init() writes      */
+
 /* Status codes.  ABI-agnostic like the PMM's (page_alloc.h): the syscall layer
  * maps them to EXO_E* codes when SCRUM-153 exposes mapping to a LibOS. */
 #define VMM_OK      0

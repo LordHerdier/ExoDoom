@@ -540,6 +540,29 @@ static void test_completion_cleared_while_masked_does_not_wedge(void)
 
 /* ── Registration ──────────────────────────────────────────────────────── */
 
+/* A real machine's INTx may never reach the PIC. The stream has to keep moving
+ * on IRQ0 alone, or a laptop plays one buffer and then goes quiet. */
+static void test_stream_survives_without_its_irq(void)
+{
+    if (!hda_present()) {
+        return;
+    }
+
+    pcm_mixer_reset();
+    CU_ASSERT_EQUAL(hda_pcm_start(), HDA_OK);
+    hda_test_set_irq_enabled(0);
+
+    uint32_t irqs = hda_irq_count();
+    uint32_t refills = hda_pcm_refills();
+    wait_ms_with_irqs(PCM_TEST_WAIT_MS);
+
+    CU_ASSERT_EQUAL(hda_irq_count(), irqs);
+    ASSERT_REFILLS(hda_pcm_refills() > refills);
+
+    hda_test_set_irq_enabled(1);
+    hda_pcm_stop();
+}
+
 void suite_hda_pcm_tests(CU_pSuite s)
 {
     CU_add_test(s, "the real freedoom2 module is mounted",
@@ -558,6 +581,8 @@ void suite_hda_pcm_tests(CU_pSuite s)
                 test_stopping_all_voices_yields_silence);
     CU_add_test(s, "a tone takes the stream back",
                 test_tone_takes_the_stream_back);
+    CU_add_test(s, "stream survives without its IRQ",
+                test_stream_survives_without_its_irq);
     CU_add_test(s, "streaming takes the stream from a tone",
                 test_streaming_takes_the_stream_from_a_tone);
     CU_add_test(s, "generic stop leaves streaming mode",

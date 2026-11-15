@@ -547,6 +547,18 @@ moving pixels remains the option if high-frequency output ever needs more
 headroom than a wide-store loop buys — but the per-scroll cost is no longer
 dominated by single-byte stores.
 
+**The aperture is mapped write-combining.** `vmm_init()` reprograms PAT entry 1
+from write-through to WC (as Linux does) and maps the framebuffer with `VMM_WC`
+(PWT alone). With plain write-back attributes QEMU is fast, because its
+framebuffer is ordinary RAM, but a real machine's firmware MTRRs mark the
+aperture uncached, and every 8-byte store of the compositor's 3 MB copy became
+its own bus write, with interrupts off. On the Yoga 7 that cost enough PIT ticks
+to halve Doom's speed (`docs/drivers/pit.md` §5). PAT WC over an MTRR UC range
+is WC, so the copy becomes burst writes. `fb_compositor_service()` ends with an
+`sfence` to drain the combining buffers. Reads from the aperture are uncached
+under WC, which is why nothing after boot reads it: the console scroll above
+does, but only during the boot log.
+
 **`DG_DrawFrame`'s per-row accumulator walk used to be redone every frame
 (SCRUM-78).** Full measurement and the precomputed-LUT fix are in §7 above;
 noted here because it's the same shape of mistake as SCRUM-162's scrolling

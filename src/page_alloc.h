@@ -69,10 +69,10 @@ uint32_t reclaim_pages_owned(page_owner_t owner);
 // Initializes the bitmap allocator, registering every MULTIBOOT_MMAP_AVAILABLE
 // region above 1 MB (SCRUM-158) -- not just the first -- each with its own
 // bitmap + owner table, up to MAX_PAGE_REGIONS regions (extras are logged and
-// skipped, not treated as fatal). A region's bitmap/owner table is bump-
-// allocated (kmalloc) as it is registered; the kernel/heap, multiboot-info and
-// WAD-module ranges are then reserved across whichever regions actually
-// contain them. See alloc_pages_contig_owned() below for the one behavioral
+// skipped, not treated as fatal). A region's bitmap/owner table is placed in
+// usable RAM clear of the kernel, the multiboot info and every module, below
+// the boot map's 4 GiB; all of those ranges are then reserved across whichever
+// regions actually contain them. See alloc_pages_contig_owned() below for the one behavioral
 // consequence of managing more than one region: a contiguous run can never
 // span two of them.
 void page_alloc_init(const struct mb2_info* mb);
@@ -132,6 +132,10 @@ int page_alloc_is_live(void);
 // or 0 before it has run. For tests/introspection only -- allocation callers
 // never need to know how many regions back the pool.
 uint32_t page_alloc_region_count(void);
+
+// Where region `index`'s bitmap + owner table was placed. Returns 0, or -1 past
+// the last one. For tests/introspection only.
+int page_alloc_metadata_range(uint32_t index, uintptr_t* start, uintptr_t* end);
 
 /* ---- Revocation / repossession (SCRUM-156) ------------------------------
  *

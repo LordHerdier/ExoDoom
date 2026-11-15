@@ -34,6 +34,7 @@ make docker-run                # Build, then boot the ISO in QEMU (GRUB menu)
 make docker-run-kernel         # Build, then boot the ISO with the GRUB menu skipped -- preferred for dev iteration
 make docker-run-blank         # Like docker-run-kernel but on a zeroed disk: exercises the first-boot format prompt
 make run-uefi                  # Build, then boot the ISO under UEFI firmware (OVMF) on host QEMU: what a UEFI-only laptop sees
+make run-usb                   # Build, then boot build/exodoom-usb.iso as a USB stick under UEFI on q35 (host QEMU): what a laptop does
 make demo-rehearse             # Build, then run the client demo unattended over QMP (host QEMU; docs/demo.md)
 make docker-test               # Build with TESTING=1, boot, stream serial test output
 make docker-ci                 # Same as docker-test; what CI runs
@@ -131,6 +132,7 @@ identity maps (virtual == physical), with page 0 unmapped as a NULL guard.
 | Resource ownership (secure binding) | `src/page_alloc.c/h` (pages), `src/fb_binding.c/h`, `src/disk_binding.c/h` |
 | Resource revocation | `src/revoke.c/h` and the `*_revoke_*` primitives |
 | Disk: ATA PIO (all four IDE positions), block-device registry (device 0 = system disk) | `src/ata.c/h`, `src/blkdev.c/h`, `src/syscall_disk.c/h` |
+| System disk in RAM, for hardware with no drivable disk (GRUB module, writes lost at reboot) | `src/ramdisk.c/h`, `src/grub-usb.cfg` |
 | LibOS-space filesystem (ExoFS) + `exo_file_*` descriptor API | `src/libos_fs/` (`exo_file.c/h` for descriptors) — **not part of the kernel**; syscalls #9–16 are reserved, never bound |
 | Keyboard / mouse (`kbd_source`: which keyboard feeds which context) | `src/ps2.c/h`, `src/kbd_ring.c/h`, `src/kbd_source.c/h`, `src/syscall_kbd_bind.c/h` (`exo_kbd_bind` #44), `src/ps2_mouse.c/h` |
 | Freestanding libc | `src/string.c/h`, `src/ctype.c/h`, `src/stdio.c/h`, `src/stdlib.c/h`, `src/errno.c/h`, `src/fpconv.c/h`; header-only shims `src/strings.h`, `src/inttypes.h`, `src/math.h`, `src/unistd.h`, `src/assert.h`, `src/fcntl.h`, `src/sys/*.h` |
@@ -167,6 +169,8 @@ area.
 
 **Memory and ownership**
 - `kmalloc`/`malloc` are the kernel heap; page tables come from `alloc_page()`.
+  The PMM's own tables are placed by `boot_carve()`, not bumped behind the kernel:
+  a UEFI map's first usable region can end just past it.
   → `docs/memory.md` §5, §6b.
 - Any check on a physical page asks `fb_binding_check_map()` first, then
   `page_owner()`; every compare in `page_alloc.c` masks the revoke bit

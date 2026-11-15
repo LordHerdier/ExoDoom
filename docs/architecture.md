@@ -1488,6 +1488,7 @@ The entire toolchain runs inside Docker. No host cross-compiler is required.
 | `make docker-build`             | Build kernel + ISO                                    |
 | `make docker-run`               | Boot ISO in QEMU (GRUB menu)                          |
 | `make docker-run-kernel`        | Boot the ISO with the GRUB menu skipped (`qemu -kernel` can't load Multiboot 2) |
+| `make run-usb`                  | Boot `build/exodoom-usb.iso` as a USB stick on host QEMU under OVMF on q35: the laptop path. GRUB loads `exodoom_disk.img` as a module and `src/ramdisk.c` registers it as the system disk, because the kernel cannot read a laptop's NVMe or USB 3. Write the ISO raw (balenaEtcher): Rufus's ISO mode copies its files to FAT32, and GRUB then stops at `grub rescue>` |
 | `make run-uefi`                 | Boot the ISO on host QEMU under EDK2/OVMF (i440FX; `UEFI_MACHINE=q35` drops legacy IDE to mimic a laptop, so no disk until AHCI); `OVMF_CODE=`/`OVMF_VARS=` override the firmware paths |
 | `make docker-test`              | Build with `TESTING=1`, boot, stream serial output    |
 | `make docker-ci`                | As `docker-test`; used by GitHub Actions              |

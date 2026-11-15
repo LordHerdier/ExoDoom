@@ -1249,5 +1249,21 @@ cp src/grub.cfg build/isodir/boot/grub/grub.cfg
 echo "[7/7] Create ISO -> build/exodoom.iso"
 grub-mkrescue -o build/exodoom.iso build/isodir >/dev/null
 
+# A second ISO for real hardware: the disk image goes on it as a GRUB module,
+# since the kernel cannot read a laptop's disks or the stick itself
+# (src/ramdisk.h). Separate from exodoom.iso because every QEMU target boots that
+# one with -m 256M and an IDE disk, where a 160 MiB module would only cost RAM.
+# Skipped for tests, which boot exodoom.iso and would not use it.
+if [[ "${TESTING:-0}" != "1" ]]; then
+  echo "[7b/7] Create USB ISO -> build/exodoom-usb.iso"
+  rm -rf build/isodir-usb
+  cp -r build/isodir build/isodir-usb
+  cp src/grub-usb.cfg build/isodir-usb/boot/grub/grub.cfg
+  cp build/exodoom_disk.img build/isodir-usb/boot/exodoom_disk.img
+  grub-mkrescue -o build/exodoom-usb.iso build/isodir-usb >/dev/null
+  rm -rf build/isodir-usb
+  ls -lh build/exodoom-usb.iso
+fi
+
 echo "Done:"
 ls -lh build/exodoom build/exodoom.iso build/exodoom_disk.img build/exodoom_disk2.img build/usb.img

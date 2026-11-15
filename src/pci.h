@@ -77,7 +77,9 @@
  * `-device intel-hda` reports class 0x04 (multimedia controller), subclass
  * 0x03 (audio device) -- i.e. the "0x0403" of the ticket. */
 #define PCI_CLASS_MULTIMEDIA     0x04
+#define PCI_SUBCLASS_AUDIO       0x01
 #define PCI_SUBCLASS_AUDIO_DEV   0x03
+#define PCI_VENDOR_INTEL         0x8086
 #define PCI_CLASS_BRIDGE         0x06
 #define PCI_SUBCLASS_PCI_BRIDGE  0x04
 /* Serial bus controller / USB; the prog-if picks the host controller

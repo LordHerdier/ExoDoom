@@ -25,6 +25,9 @@
  */
 
 #include "kunit.h"
+#include "mmap.h"
+#include "memory.h"
+#include "multiboot2.h"
 #include "page_alloc.h"
 
 #include <stdint.h>
@@ -128,8 +131,47 @@ static void test_contig_run_pages_resolve_consistently(void)
     }
 }
 
+/* Every region's bitmap + owner table is in usable RAM the boot map could
+ * write, clear of the kernel and the multiboot info, and reserved. They used to
+ * be bumped along behind the kernel, which on a fragmented UEFI map ran straight
+ * over the firmware memory behind the first region. */
+static void test_metadata_in_usable_ram(void)
+{
+    extern uint8_t _load_start[];
+    uint32_t count = 0;
+    const mmap_region_t *map = mmap_get_regions(&count);
+    const struct mb2_info *mb = mmap_get_info();
+    uintptr_t start, end;
+    uint32_t seen = 0;
+
+    for (uint32_t i = 0; page_alloc_metadata_range(i, &start, &end) == 0; i++) {
+        seen++;
+        int inside = 0;
+        for (uint32_t r = 0; r < count; r++) {
+            if (map[r].type == MULTIBOOT_MMAP_AVAILABLE &&
+                start >= map[r].base && end <= map[r].base + map[r].length) {
+                inside = 1;
+            }
+        }
+        CU_ASSERT_TRUE(inside);
+        CU_ASSERT_TRUE(end <= 0x100000000ull);
+        CU_ASSERT_TRUE(start >= memory_base_address() || end <= (uintptr_t)_load_start);
+        CU_ASSERT_TRUE(start >= (uintptr_t)mb + mb->total_size || end <= (uintptr_t)mb);
+        CU_ASSERT_EQUAL(page_owner((void *)start), PAGE_OWNER_KERNEL);
+        CU_ASSERT_EQUAL(page_owner((void *)(end - 4096u)), PAGE_OWNER_KERNEL);
+
+        for (uint32_t j = 0; j < i; j++) {
+            uintptr_t other_start, other_end;
+            CU_ASSERT_EQUAL(page_alloc_metadata_range(j, &other_start, &other_end), 0);
+            CU_ASSERT_TRUE(start >= other_end || end <= other_start);
+        }
+    }
+    CU_ASSERT_EQUAL(seen, page_alloc_region_count());
+}
+
 void suite_page_alloc_tests(CU_pSuite s)
 {
+    CU_add_test(s, "metadata sits in usable RAM", test_metadata_in_usable_ram);
     CU_add_test(s, "region count is positive after init",
             test_region_count_positive);
     CU_add_test(s, "alloc/free round trip",           test_alloc_free_roundtrip);

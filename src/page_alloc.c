@@ -8,13 +8,36 @@
 
 #define PAGE_SIZE 4096
 
+extern uint8_t _load_start[];
+
 /* SCRUM-158: every MULTIBOOT_MMAP_AVAILABLE region above 1 MB gets its own
  * bitmap + owner table, rather than the allocator managing only the first
- * such region. mmap.h's MAX_MMAP_REGIONS is 32; usable regions above 1M are
- * always a small subset of the full mmap, so a lower cap here is fine --
- * anything past it is silently skipped with a serial_print, the same
- * failure style as "no usable region found" below. */
-#define MAX_PAGE_REGIONS 8
+ * such region. Real UEFI maps are fragmented, and the early regions are often
+ * the small ones, so a low cap here can drop the RAM that a large contiguous
+ * run needs. Anything past it is skipped with a serial_print, the same failure
+ * style as "no usable region found" below. */
+#define MAX_PAGE_REGIONS 32
+
+/* The boot map (src/boot.s) identity-maps only the first 4 GiB, and it is the
+ * map page_alloc_init() runs on: metadata above this could not be written. */
+#define BOOT_MAP_LIMIT 0x100000000ull
+
+/* Modules boot_carve() steers around. One is all anything loads today. */
+#define MAX_BOOT_MODULES 8
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+} phys_range_t;
+
+/* What was in memory before the PMM existed: kernel image, multiboot info,
+ * modules. */
+static phys_range_t boot_busy[2 + MAX_BOOT_MODULES];
+static uint32_t boot_busy_count = 0;
+
+/* Each region's bitmap + owner table. */
+static phys_range_t metadata[MAX_PAGE_REGIONS];
+static uint32_t metadata_count = 0;
 
 typedef struct {
     uintptr_t     base;
@@ -26,8 +49,8 @@ typedef struct {
 
 static page_region_t regions[MAX_PAGE_REGIONS];
 static uint32_t region_count = 0;
-/* Set once page_alloc_init() has finished -- including its own kmalloc calls,
- * which is why this is not simply `region_count != 0`. */
+/* Set once page_alloc_init() has finished. region_count goes non-zero partway
+ * through it, which is why this is not simply `region_count != 0`. */
 static int pmm_live = 0;
 
 
@@ -90,6 +113,58 @@ static int region_index_of(void* addr, uint32_t* rindex, uint32_t* pindex) {
     return -1;
 }
 
+/* The end of whatever [start, end) overlaps, or 0 if it is clear. */
+static uintptr_t boot_overlap_end(uintptr_t start, uintptr_t end) {
+    for (uint32_t i = 0; i < boot_busy_count; i++) {
+        if (start < boot_busy[i].end && boot_busy[i].start < end) {
+            return boot_busy[i].end;
+        }
+    }
+    for (uint32_t i = 0; i < metadata_count; i++) {
+        if (start < metadata[i].end && metadata[i].start < end) {
+            return metadata[i].end;
+        }
+    }
+    return 0;
+}
+
+/* Find room for one region's metadata in usable RAM, clear of everything
+ * already there. This used to be kmalloc() right behind the kernel, which
+ * assumes the RAM behind the kernel goes on for as long as the tables do. That
+ * assumption is what fails on UEFI: the first usable region can end a few MiB
+ * past the kernel (0x800000 under OVMF), and at 16 GiB the owner table alone is
+ * 8 MiB, so the bump pointer ran straight over the ACPI NVS behind it. */
+static void* boot_carve(size_t size, const mmap_region_t* mmap_regions,
+                        uint32_t count) {
+    size = align_up_uintptr(size, PAGE_SIZE);
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (mmap_regions[i].type != MULTIBOOT_MMAP_AVAILABLE ||
+            mmap_regions[i].base < 0x100000 ||
+            mmap_regions[i].base >= BOOT_MAP_LIMIT) {
+            continue;
+        }
+
+        uint64_t end = mmap_regions[i].base + mmap_regions[i].length;
+        if (end > BOOT_MAP_LIMIT) {
+            end = BOOT_MAP_LIMIT;
+        }
+
+        uintptr_t cand = align_up_uintptr((uintptr_t)mmap_regions[i].base, PAGE_SIZE);
+        while (cand + size <= end) {
+            uintptr_t next = boot_overlap_end(cand, cand + size);
+            if (next == 0) {
+                metadata[metadata_count].start = cand;
+                metadata[metadata_count].end   = cand + size;
+                metadata_count++;
+                return (void*)cand;
+            }
+            cand = align_up_uintptr(next, PAGE_SIZE);
+        }
+    }
+    return NULL;
+}
+
 static void reserve_region(uintptr_t start, uintptr_t end) {
     start = align_down_uintptr(start, PAGE_SIZE);
     end   = align_up_uintptr(end, PAGE_SIZE);
@@ -108,30 +183,28 @@ void page_alloc_init(const struct mb2_info* mb) {
         return;
     }
 
-    /* Skip kmalloc's bump pointer past every GRUB module before the
-     * per-region kmalloc() calls below (bitmap, owner table) touch it. GRUB
-     * commonly places the first module immediately after the kernel image --
-     * the same address memory_init() starts bump-allocating from -- so
-     * without this, those calls can land squarely on top of module bytes
-     * nothing has reserved yet. reserve_region() for modules further down is
-     * too late to prevent that: it marks pages busy in the PMM's bitmap, it
-     * does not undo bytes the bump allocator already overwrote allocating
-     * that very bitmap. */
+    /* Record what is already in memory before anything is placed around it. */
+    boot_busy[boot_busy_count].start = (uintptr_t)_load_start;
+    boot_busy[boot_busy_count].end   = memory_base_address();
+    boot_busy_count++;
+    boot_busy[boot_busy_count].start = (uintptr_t)mb;
+    boot_busy[boot_busy_count].end   = (uintptr_t)mb + mb->total_size;
+    boot_busy_count++;
     {
-        uintptr_t max_mod_end = 0;
         const struct mb2_tag *tag = mb2_first_tag(mb);
         const uintptr_t tags_end = (uintptr_t)mb + mb->total_size;
         while ((uintptr_t)tag < tags_end && tag->type != MB2_TAG_END) {
             if (tag->type == MB2_TAG_MODULE) {
+                if (boot_busy_count == 2 + MAX_BOOT_MODULES) {
+                    serial_print("page_alloc: too many modules; the rest may be overwritten\n");
+                    break;
+                }
                 const struct mb2_tag_module *m = (const struct mb2_tag_module *)tag;
-                if ((uintptr_t)m->mod_end > max_mod_end)
-                    max_mod_end = (uintptr_t)m->mod_end;
+                boot_busy[boot_busy_count].start = m->mod_start;
+                boot_busy[boot_busy_count].end   = m->mod_end;
+                boot_busy_count++;
             }
             tag = mb2_next_tag(tag);
-        }
-        uintptr_t base = memory_base_address();
-        if (max_mod_end > base) {
-            kmalloc(max_mod_end - base);
         }
     }
 
@@ -162,23 +235,24 @@ void page_alloc_init(const struct mb2_info* mb) {
             continue;
         }
 
-        uint32_t bitmap_bytes = (pages + 7) / 8;
-        uint8_t* rbitmap = (uint8_t*)kmalloc(bitmap_bytes);
+        /* One carve per region, so a region either gets both tables or is
+         * skipped whole. The owner table sits behind the bitmap at the
+         * alignment its tags need. */
+        uint32_t bitmap_bytes = ((pages + 7) / 8 + 7u) & ~7u;
+        size_t meta_bytes = (size_t)bitmap_bytes + (size_t)pages * sizeof(page_owner_t);
+        uint8_t* rbitmap = (uint8_t*)boot_carve(meta_bytes, mmap_regions, count);
+        if (rbitmap == NULL) {
+            serial_print("page_alloc: no room for a region's metadata; region skipped\n");
+            continue;
+        }
         for (uint32_t j = 0; j < bitmap_bytes; j++) {
             rbitmap[j] = 0;
         }
 
-        /* Owner table: one tag per page, all FREE to start.  Allocated
-         * before reserve_region() so it can stamp KERNEL as it marks
-         * reserved pages used.  A region's own bitmap/owner-table backing
-         * lives below memory_base_address() only for the first region (the
-         * one containing the kernel/bump pool), so it is inside the
-         * reserved range and ends up tagged KERNEL -- it is never handed
-         * out; later regions' backing is bump-allocated too but from
-         * outside their own managed range, since kmalloc draws from the
-         * kernel's single bump pool regardless of which region it is
-         * building metadata for. */
-        page_owner_t* rowners = (page_owner_t*)kmalloc(pages * sizeof(page_owner_t));
+        /* Owner table: one tag per page, all FREE to start. Allocated before
+         * reserve_region() so it can stamp KERNEL as it marks reserved pages
+         * used. */
+        page_owner_t* rowners = (page_owner_t*)(rbitmap + bitmap_bytes);
         for (uint32_t j = 0; j < pages; j++) {
             rowners[j] = PAGE_OWNER_FREE;
         }
@@ -209,8 +283,7 @@ void page_alloc_init(const struct mb2_info* mb) {
 
     serial_print("page_alloc: regions registered\n");
 
-    /* Kernel image + bump pool live at the start of the first managed
-     * region. */
+    /* Kernel image lives at the start of the first managed region. */
     uintptr_t reserve_start = regions[0].base;
     uintptr_t reserve_end   = (uintptr_t)memory_base_address();
 
@@ -229,21 +302,26 @@ void page_alloc_init(const struct mb2_info* mb) {
     reserve_region((uintptr_t)mb, (uintptr_t)mb + mb->total_size);
     serial_print("page_alloc: multiboot info reserved\n");
 
-    /* src/grub.cfg loaded exactly one GRUB module (the WAD) before
-     * SCRUM-190 moved the IWAD onto the ExoFS-backed disk image instead --
-     * mmap_find_module() only reports the first MB2_TAG_MODULE tag, which
-     * was why one call was enough here. A normal boot now passes no
-     * module at all, so this is permanently a no-op until something else
-     * loads one; left in rather than removed since mmap_find_module()
-     * itself is still a general multiboot-module lookup other code may
-     * yet want. */
-    uint64_t mod_start, mod_end;
-    if (mmap_find_module(&mod_start, &mod_end) == 0) {
-        reserve_region((uintptr_t)mod_start, (uintptr_t)mod_end);
-        serial_print("page_alloc: modules reserved\n");
+    /* Modules (src/grub-usb.cfg's disk image) and each region's own tables.
+     * boot_busy[0] and [1] are the two ranges reserved just above. */
+    for (uint32_t i = 2; i < boot_busy_count; i++) {
+        reserve_region(boot_busy[i].start, boot_busy[i].end);
     }
+    for (uint32_t i = 0; i < metadata_count; i++) {
+        reserve_region(metadata[i].start, metadata[i].end);
+    }
+    serial_print("page_alloc: modules and metadata reserved\n");
     serial_print("page_alloc: initialized\n");
     pmm_live = 1;
+}
+
+int page_alloc_metadata_range(uint32_t index, uintptr_t* start, uintptr_t* end) {
+    if (index >= metadata_count) {
+        return -1;
+    }
+    *start = metadata[index].start;
+    *end   = metadata[index].end;
+    return 0;
 }
 
 void* alloc_page_owned(page_owner_t owner) {

@@ -4,7 +4,9 @@
 #include <stdint.h>
 #include "multiboot2.h"
 
-#define MAX_MMAP_REGIONS 32
+/* A UEFI memory map runs well past the handful of entries BIOS firmware
+ * reports, and entries past this are invisible to the PMM and the kernel map. */
+#define MAX_MMAP_REGIONS 128
 
 /* Memory type constants — re-exported from multiboot2.h for convenience */
 enum {

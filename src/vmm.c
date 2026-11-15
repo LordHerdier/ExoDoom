@@ -25,6 +25,7 @@
 #include "multiboot2.h"
 #include "page_alloc.h"
 #include "serial.h"
+#include "msr.h"
 
 /*
  * Bits 51:12 of an entry — the physical address of the next table or leaf.
@@ -785,6 +786,15 @@ int vmm_init(const struct mb2_info *mb, const struct mb2_tag_framebuffer *fb) {
         return VMM_ENOMEM;
     }
 
+    /* PAT entry 1: write-through -> write-combining (VMM_WC). Before any
+     * mapping uses it, so there is nothing cached under the old type to
+     * flush. */
+    {
+        uint64_t pat = rdmsr(MSR_IA32_PAT);
+        pat = (pat & ~(0xFFULL << 8)) | (VMM_PAT_ENTRY1_WC << 8);
+        wrmsr(MSR_IA32_PAT, pat);
+    }
+
     int rc;
 
     /*
@@ -853,14 +863,16 @@ int vmm_init(const struct mb2_info *mb, const struct mb2_tag_framebuffer *fb) {
     /*
      * 5. The framebuffer aperture.  It sits in the PCI MMIO hole above RAM, so
      * no mmap region covers it — without this the console dies the moment CR3
-     * is loaded.  Mapped cached (no PCD): QEMU's framebuffer is coherent, and
-     * uncached writes would cost Doom's blit dearly.  Real hardware wants
-     * write-combining via MTRR/PAT, which is SCRUM-16's problem.
+     * is loaded.  Write-combining (VMM_WC): with plain WB attributes a real
+     * machine's firmware MTRRs still make the aperture uncached, and the
+     * compositor's 3 MB copy then took long enough with interrupts off to
+     * swallow PIT ticks and halve Doom's speed on a laptop.  WC turns the
+     * copy's stores into burst writes.
      */
     if (fb != NULL && fb->addr != 0) {
         uint64_t fb_size = (uint64_t)fb->pitch * fb->height;
 
-        rc = map_identity(fb->addr, fb->addr + fb_size, KERNEL_LEAF);
+        rc = map_identity(fb->addr, fb->addr + fb_size, KERNEL_LEAF | VMM_WC);
         if (rc != VMM_OK) {
             serial_print("vmm: failed to map the framebuffer\n");
             goto fail;

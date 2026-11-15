@@ -1,4 +1,4 @@
-.PHONY: docker-build docker-run docker-run-kernel docker-run-blank run-blank run-uefi run-keep docker-test docker-build-doom docker-link-doom demo-rehearse clean
+.PHONY: docker-build docker-run docker-run-kernel docker-run-blank run-blank run-uefi run-usb run-keep docker-test docker-build-doom docker-link-doom demo-rehearse clean
 
 DEBUG ?= 0
 # AUDIO_PROFILE=1 compiles in the MUSPROF/HDAPROF serial timing reports
@@ -214,6 +214,22 @@ run-uefi: docker-build
 	  -drive if=pflash,format=raw,readonly=on,file="$(OVMF_CODE)" \
 	  -drive if=pflash,format=raw,file=build/ovmf_vars.fd \
 	  -cdrom build/exodoom.iso -drive file=build/exodoom_disk.img,format=raw,if=ide,index=0 $(QEMU_DISK2_ARGS) -device intel-hda -device hda-output,audiodev=snd0 $(HOST_QEMU_AV_ARGS) $(QEMU_USB_ARGS) -no-reboot -serial stdio
+
+# Boot the USB stick image the way a laptop would: UEFI, q35 (no IDE) and the ISO
+# on a USB 3 controller. xHCI is firmware's and GRUB's only; the kernel reads the
+# disk image GRUB loaded into RAM (src/ramdisk.h).
+run-usb: docker-build
+	@test -f "$(OVMF_CODE)" && test -f "$(OVMF_VARS)" || { \
+	  echo "run-usb: OVMF firmware not found (OVMF_CODE=$(OVMF_CODE), OVMF_VARS=$(OVMF_VARS)) -- pass OVMF_CODE=... OVMF_VARS=..."; \
+	  exit 1; }
+	cp "$(OVMF_VARS)" build/ovmf_vars.fd && chmod u+w build/ovmf_vars.fd
+	qemu-system-x86_64 -m 2G -machine q35 \
+	  -drive if=pflash,format=raw,readonly=on,file="$(OVMF_CODE)" \
+	  -drive if=pflash,format=raw,file=build/ovmf_vars.fd \
+	  -device qemu-xhci,id=xhci \
+	  -drive if=none,id=stick,format=raw,read-only=on,file=build/exodoom-usb.iso \
+	  -device usb-storage,bus=xhci.0,drive=stick,bootindex=1 \
+	  -device intel-hda -device hda-output,audiodev=snd0 $(HOST_QEMU_AV_ARGS) -no-reboot -serial stdio
 
 # Rehearse the client demo unattended (SCRUM-121, docs/demo.md): run-blank's
 # machine, but headless and driven over QMP; screenshots and serial land in

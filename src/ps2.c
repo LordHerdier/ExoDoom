@@ -4,6 +4,7 @@
 #include "serial.h"
 #include "pic.h"
 #include "context.h"
+#include "hda.h"
 
 #define PS2_DATA_PORT   0x60
 #define PS2_STATUS_PORT 0x64
@@ -437,6 +438,22 @@ void ps2_process_scancode(uint8_t scancode) {
      * what lets release events reach the queue for extended keys. */
     bool release = (scancode & 0x80) != 0;
     uint8_t code = (uint8_t)(scancode & 0x7F);
+
+    /* A laptop's volume keys (set 1: E0 30 up, E0 2E down, E0 20 mute) have no
+     * OS to answer them, so they turn the codec's amps directly and are not
+     * queued: no program has a use for them. Holding one repeats the make
+     * code, which steps again, as an OS would. */
+    if (ps2_extended && (code == 0x30 || code == 0x2E || code == 0x20)) {
+        ps2_extended = false;
+        if (!release) {
+            if (code == 0x20) {
+                hda_volume_mute_toggle();
+            } else {
+                hda_volume_step(code == 0x30);
+            }
+        }
+        return;
+    }
 
     ps2_key_t key = ps2_translate_scancode(code);
     bool extended = ps2_extended;

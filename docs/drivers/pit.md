@@ -149,6 +149,24 @@ concern for QEMU sessions, but the cast is correct practice.
 When `frequency == 1000`, this simplifies to `ticks * 1` — the compiler will
 optimise away the multiply and divide entirely.
 
+**Counting edges loses time; the TSC does not.** An IRQ0 edge that arrives
+while IF is clear is merged with the next one, so every interrupts-off stretch
+longer than a tick period slows this clock, and Doom slows with it (its whole
+sense of time is `kernel_get_ticks_ms()`). In QEMU at 250 Hz the loss is nil.
+On the first real laptop (Yoga 7 14IAL7) the compositor's framebuffer copy,
+which runs with IF clear (`fb_compositor_service()`), was slow enough to make
+the game run at about half speed while its FPS overlay, measured with the same
+clock, still read a healthy ~70. So `kernel_main` calls `pit_calibrate_tsc()`
+right after its `sti`: on a CPU whose TSC is invariant (CPUID 80000007H EDX[8],
+every Intel and AMD part of the last 15 years) it measures the TSC against 50
+ms of PIT ticks and from then on returns
+`base_ms + (rdtsc() - base_tsc) / tsc_per_ms`, continuing from the tick-count
+reading at the switch so the clock never jumps. Without an invariant TSC (QEMU's
+default CPU, and so every test boot) the tick count stays the clock. The boot
+log says which (`Timebase: ...`). The tick count still drives everything that
+is *periodic* (the compositor flag, the once-a-second print flag); only the
+reading of time changed.
+
 **Reading `ticks` without disabling interrupts.** On x86, a 32-bit aligned read
 is atomic with respect to IRQs (the CPU will not interrupt mid-read of a 32-bit
 value on a 32-bit bus). This is safe for the single-reader/single-writer case

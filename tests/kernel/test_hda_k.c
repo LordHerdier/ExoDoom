@@ -39,6 +39,7 @@
 #include "hda.h"
 #include "pci.h"
 #include "pit.h"
+#include "ps2.h"
 
 #include <stdint.h>
 
@@ -255,13 +256,44 @@ static void test_output_amp_unmuted_at_full_gain(void)
                         &amp);
     CU_ASSERT_EQUAL(rc, HDA_OK);
 
-    /* Unmuted, and at the top of the widget's own range. */
+    /* Unmuted, and cut by the driver's output attenuation, once. */
     CU_ASSERT_EQUAL(amp & HDA_AMP_GET_MUTE, 0);
-    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(amp), steps);
+    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(amp), hda_output_gain(cap));
+    CU_ASSERT_TRUE(HDA_AMP_GET_GAIN(amp) < steps);
 
     /* And the specific wrong answer the old code gave, called out by name so
      * a failure here says what happened rather than just "not equal". */
     CU_ASSERT_NOT_EQUAL(HDA_AMP_GET_GAIN(amp), (cap >> 16) & 0x7F);
+}
+
+/* The cut is in dB, so it is a different number of steps on each codec. */
+static void test_output_gain_is_in_db(void)
+{
+    /* QEMU's hda-output: 0 dB at 74, 1 dB steps; 24 dB down is 50. */
+    CU_ASSERT_EQUAL(HDA_OUTPUT_ATTEN_DB, 24u);
+    CU_ASSERT_EQUAL(hda_output_gain(74u | (74u << 8) | (3u << 16)), 50u);
+    /* A Realtek-style DAC: 0 dB at 87, 0.75 dB steps. 24 / 0.75 is 32. */
+    CU_ASSERT_EQUAL(hda_output_gain(87u | (87u << 8) | (2u << 16)), 55u);
+    /* The volume keys step back onto the boot level exactly. */
+    CU_ASSERT_EQUAL(HDA_OUTPUT_ATTEN_DB % HDA_VOLUME_STEP_DB, 0u);
+    /* A range that stops short of the cut bottoms out rather than wrapping. */
+    CU_ASSERT_EQUAL(hda_output_gain(10u | (10u << 8) | (3u << 16)), 0u);
+    /* Any other cut, for the volume keys: none is the 0 dB point itself. */
+    CU_ASSERT_EQUAL(hda_output_gain_at(74u | (74u << 8) | (3u << 16), 0), 74u);
+    CU_ASSERT_EQUAL(hda_output_gain_at(74u | (74u << 8) | (3u << 16), 22), 52u);
+    /* 18 / 0.75 = 24 steps under 87. */
+    CU_ASSERT_EQUAL(hda_output_gain_at(87u | (87u << 8) | (2u << 16), 18), 63u);
+}
+
+/* What the Yoga 7's controller reports, and what must not be taken for HDA. */
+static void test_controller_classes(void)
+{
+    CU_ASSERT_TRUE(hda_is_controller(0x8086, 0x04, 0x03));
+    CU_ASSERT_TRUE(hda_is_controller(0x10DE, 0x04, 0x03));
+    CU_ASSERT_TRUE(hda_is_controller(0x8086, 0x04, 0x01));
+    CU_ASSERT_FALSE(hda_is_controller(0x1022, 0x04, 0x01));
+    CU_ASSERT_FALSE(hda_is_controller(0x8086, 0x04, 0x00));
+    CU_ASSERT_FALSE(hda_is_controller(0x8086, 0x03, 0x03));
 }
 
 static void test_stream_and_bdl_programmed(void)
@@ -409,8 +441,115 @@ static void test_timed_tone_ends_on_its_own(void)
     CU_ASSERT_EQUAL(hda_sd_read32(HDA_SD_CTL) & HDA_SDCTL_RUN, 0);
 }
 
+/* The Yogas whose bass speakers hide behind a pin that says "not connected". */
+static void test_board_quirk_table(void)
+{
+    CU_ASSERT_TRUE(hda_quirk_known(0x10EC0287, 0x17AA3869));   /* Yoga 7 14IAL7 */
+    CU_ASSERT_TRUE(hda_quirk_known(0x10EC0287, 0x17AA3801));   /* Yoga 9 14IAP7 */
+    CU_ASSERT_FALSE(hda_quirk_known(0x10EC0287, 0x17AA0000));  /* another board */
+    CU_ASSERT_FALSE(hda_quirk_known(0x10EC0256, 0x17AA3869));  /* another codec */
+
+    /* The bass pin: firmware's "no connection" becomes a built-in speaker. */
+    uint32_t cfg = hda_quirk_pin_config(0x10EC0287, 0x17AA3869, 0x17, 0x411111F0);
+    CU_ASSERT_EQUAL(cfg, 0x90170121);
+    CU_ASSERT_EQUAL(HDA_PINCFG_DEVICE(cfg), HDA_PINCFG_DEV_SPEAKER);
+    CU_ASSERT_EQUAL(HDA_PINCFG_CONN(cfg), HDA_PINCFG_CONN_FIXED);
+    CU_ASSERT_EQUAL(HDA_PINCFG_CONN(0x411111F0u), HDA_PINCFG_CONN_NONE);
+
+    /* Every other pin, and every other board, keeps what it reports. */
+    CU_ASSERT_EQUAL(hda_quirk_pin_config(0x10EC0287, 0x17AA3869, 0x14, 0x90170110),
+                    0x90170110);
+    CU_ASSERT_EQUAL(hda_quirk_pin_config(0x10EC0287, 0x17AA0000, 0x17, 0x411111F0),
+                    0x411111F0);
+
+    /* QEMU's codec is not one of them, so its routing is untouched. */
+    CU_ASSERT_FALSE(hda_board_quirk());
+}
+
+/* Read the DAC's left output amp back from the codec. */
+static uint32_t dac_amp(void)
+{
+    uint32_t amp = 0;
+    CU_ASSERT_EQUAL(hda_codec_verb(hda_codec_addr(), hda_dac_node(),
+                                   HDA_VERB_GET_AMP_GAIN_MUTE | HDA_AMP_GET_OUTPUT_LEFT,
+                                   &amp), HDA_OK);
+    return amp;
+}
+
+static void press(uint8_t code)
+{
+    ps2_process_scancode(0xE0);
+    ps2_process_scancode(code);
+    ps2_process_scancode(0xE0);
+    ps2_process_scancode((uint8_t)(code | 0x80));
+}
+
+/*
+ * The laptop's volume keys reach the codec's amp, in dB, and no program sees
+ * them. QEMU's DAC has a stepped amp, so the readback is the proof.
+ */
+static void test_volume_keys_move_the_amp(void)
+{
+    uint32_t cap = 0;
+    CU_ASSERT_EQUAL(hda_codec_verb(hda_codec_addr(), hda_dac_node(),
+                                   HDA_VERB_GET_PARAMETER | HDA_PARAM_OUT_AMP_CAP,
+                                   &cap), HDA_OK);
+    if (HDA_AMPCAP_NUM_STEPS(cap) == 0) {
+        return;
+    }
+    kbd_reset();
+    CU_ASSERT_EQUAL(hda_volume_atten_db(), HDA_OUTPUT_ATTEN_DB);
+
+    press(0x30);                                            /* volume up */
+    CU_ASSERT_EQUAL(hda_volume_atten_db(), HDA_OUTPUT_ATTEN_DB - HDA_VOLUME_STEP_DB);
+    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(dac_amp()),
+                    hda_output_gain_at(cap, HDA_OUTPUT_ATTEN_DB - HDA_VOLUME_STEP_DB));
+    CU_ASSERT_TRUE(HDA_AMP_GET_GAIN(dac_amp()) > hda_output_gain(cap));
+
+    press(0x2E);                                            /* volume down */
+    CU_ASSERT_EQUAL(hda_volume_atten_db(), HDA_OUTPUT_ATTEN_DB);
+    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(dac_amp()), hda_output_gain(cap));
+
+    press(0x20);                                            /* mute */
+    CU_ASSERT_TRUE(hda_volume_muted());
+    CU_ASSERT_NOT_EQUAL(dac_amp() & HDA_AMP_GET_MUTE, 0);
+    press(0x20);                                            /* and back */
+    CU_ASSERT_FALSE(hda_volume_muted());
+    CU_ASSERT_EQUAL(dac_amp() & HDA_AMP_GET_MUTE, 0);
+    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(dac_amp()), hda_output_gain(cap));
+
+    /* A volume key unmutes, and the top is the amp's 0 dB, never past it. */
+    press(0x20);
+    for (int i = 0; i < 40; i++) {
+        press(0x30);
+    }
+    CU_ASSERT_FALSE(hda_volume_muted());
+    CU_ASSERT_EQUAL(hda_volume_atten_db(), 0);
+    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(dac_amp()), HDA_AMPCAP_OFFSET(cap));
+
+    /* The floor holds too, and stepping back lands on the boot level exactly. */
+    for (int i = 0; i < 40; i++) {
+        press(0x2E);
+    }
+    CU_ASSERT_EQUAL(hda_volume_atten_db(), HDA_VOLUME_MAX_ATTEN_DB);
+    while (hda_volume_atten_db() > HDA_OUTPUT_ATTEN_DB) {
+        hda_volume_step(1);
+    }
+    CU_ASSERT_EQUAL(hda_volume_atten_db(), HDA_OUTPUT_ATTEN_DB);
+    CU_ASSERT_EQUAL(HDA_AMP_GET_GAIN(dac_amp()), hda_output_gain(cap));
+
+    /* None of it was queued for a program. */
+    kbd_event_t ev;
+    CU_ASSERT_EQUAL(kbd_dequeue(&ev), 0);
+    kbd_reset();
+}
+
 void suite_hda_tests(CU_pSuite s)
 {
+    CU_add_test(s, "output gain is a cut in dB", test_output_gain_is_in_db);
+    CU_add_test(s, "board fixes: the Yoga bass pin",
+                test_board_quirk_table);
+    CU_add_test(s, "which PCI functions are HDA", test_controller_classes);
     CU_add_test(s, "controller found and mapped",
                 test_controller_found_and_mapped);
     CU_add_test(s, "reset completed and codec answered",
@@ -423,6 +562,8 @@ void suite_hda_tests(CU_pSuite s)
                 test_codec_walk_found_an_output);
     CU_add_test(s, "output amp unmuted at the widget's full gain",
                 test_output_amp_unmuted_at_full_gain);
+    CU_add_test(s, "volume keys move the amp and are not queued",
+                test_volume_keys_move_the_amp);
     CU_add_test(s, "stream descriptor and BDL programmed",
                 test_stream_and_bdl_programmed);
     CU_add_test(s, "BDL DMA runs and completion IRQ fires",

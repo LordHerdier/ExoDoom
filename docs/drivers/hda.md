@@ -1036,3 +1036,45 @@ snapped to a 5.3 ms grid (fixed by §12.11's sample-accurate delivery);
 with 8–29 ms refill-interrupt spread, against 48.0 kHz and a tight interrupt
 interval on `pipewire`, `pa` and `alsa`. That one is the host's, not the
 guest's — nothing in the guest can see or fix it, only the backend choice.
+
+## Real hardware
+
+First run on a Lenovo Yoga 7 14IAL7 (Alder Lake), and what a laptop does that QEMU's
+`hda-output` does not:
+
+- **Class 0401, not 0403.** Intel controllers report the audio DSP's class when firmware
+  enables it, which it does on machines with digital microphones. The HDA registers are
+  still at BAR0 and the codec link works without the DSP, so `hda_is_controller()` takes
+  0401 from Intel only. Missing this looks like a working machine: `-EXO_ENODEV` latches
+  Doom onto the PC speaker tones, which a laptop plays loud through its codec, with no
+  music and no volume control.
+- **The first pin is not the speaker.** The driver ranks pins by Configuration Default and
+  walks connection lists back to a DAC, selecting and unmuting along the way.
+- **A laptop's speakers are more than one pin.** Every built-in speaker pin is driven, on
+  the first one's DAC where the wiring allows (one amp then sets the volume of all), or on a
+  second DAC listening to the same stream tag.
+- **Some boards misreport a pin.** The Yoga 7 14IAL7 (and Yoga 9 14IAP7) put the bass
+  speakers on ALC287 pin 0x17 with a Configuration Default of "no connection", and their
+  amps behind Realtek coefficient writes on node 0x20. Driving only pin 0x14 sounds thin:
+  the first USB build did exactly that. `g_quirks[]` in `src/hda.c` matches codec id plus
+  subsystem id (verb F20, PCI 0x2C as the fallback), corrects the pin, keeps it on DAC 0x02
+  (DAC 0x06 has no volume amp) and sends the amp sequence. These are the same facts as
+  Linux's `ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK_PIN`. Other vendor amps and GPIO quirks are
+  not handled, so a board that needs one stays silent or thin until it has an entry.
+- **An amp with no gain steps is a mute switch,** so it does not take the output cut; the
+  next stepped amp does. Otherwise a path through a DAC without an amp plays at full.
+- **Amp caps may be the function group's.** A widget's own caps are valid only if it sets
+  the override bit.
+- **EAPD is in the pin caps** (`HDA_PINCAP_EAPD`), not the widget caps.
+- **INTx may never arrive,** so `hda_tick()` refills the stream if the IRQ has been quiet
+  for `HDA_PCM_POLL_MS`.
+- **Output starts `HDA_OUTPUT_ATTEN_DB` below 0 dB,** and the keyboard's volume keys move
+  it. There is no OS to answer them, so `ps2_process_scancode()` hands E0 30 / E0 2E / E0 20
+  to `hda_volume_step()` / `hda_volume_mute_toggle()` and queues nothing. Each step is
+  `HDA_VOLUME_STEP_DB` on every path's volume amp, from the amp's 0 dB point (never above)
+  down to `HDA_VOLUME_MAX_ATTEN_DB`. This assumes the laptop's keys arrive as i8042
+  scancodes, which Lenovo's usually do; it is unverified on the Yoga.
+
+A USB boot holds the boot log for 8 seconds with the driver's findings on it, since there
+is no COM1 to read them from: the codec and subsystem ids, whether a board fix applied
+(`fix=`), and the pins driven (`pin=`, `pin2=`).

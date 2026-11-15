@@ -7,9 +7,9 @@ extern char _bss_end;
 
 static uintptr_t placement_address = 0;
 /* End of the bump region as of the moment the PMM went live -- kmalloc()
- * calls made before that point (the PMM bitmap, the owner table) are bump
- * allocations; everything after routes to the heap instead.  Recorded once
- * because placement_address itself stops moving once the heap takes over. */
+ * calls made before that point are bump allocations; everything after routes
+ * to the heap instead.  Recorded once because placement_address itself stops
+ * moving once the heap takes over. */
 static uintptr_t bump_region_end = 0;
 
 static uintptr_t align_up(uintptr_t addr, uintptr_t align) {
@@ -27,14 +27,12 @@ void* kmalloc(size_t size) {
     }
 
     /*
-     * page_alloc_init() calls kmalloc() twice (bitmap, owner table) to
-     * bootstrap the PMM before it can serve alloc_page() itself, so kmalloc
-     * can't unconditionally be the heap -- it has to keep bump-allocating
-     * until the PMM it depends on is actually up, then hand off (SCRUM-25).
-     * The two bump allocations become permanent kernel infrastructure and
-     * are never freed; bump_region_end marks where they end so kfree/
-     * krealloc can refuse a pointer into that range instead of corrupting
-     * the PMM bitmap or owner table.
+     * The heap sits on the PMM, so kmalloc can't unconditionally be the heap
+     * -- it has to bump-allocate until the PMM is actually up, then hand off
+     * (SCRUM-25). A bump allocation is permanent and never freed;
+     * bump_region_end marks where they end so kfree/krealloc can refuse a
+     * pointer into that range. page_alloc_init() places its own tables itself
+     * (boot_carve()), so a normal boot makes none.
      */
     if (page_alloc_is_live()) {
         if (bump_region_end == 0) {

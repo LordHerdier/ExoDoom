@@ -84,6 +84,22 @@ static uint32_t          g_bdl_entries = HDA_BDL_ENTRIES;
 static volatile uint8_t  g_streaming;
 static volatile uint32_t g_pcm_write;
 static volatile uint32_t g_pcm_refills;
+static volatile uint32_t g_tick_ms;
+static volatile uint32_t g_pcm_last_refill_ms;
+static uint32_t g_pin_cfg;
+static uint32_t g_codec_id;               /* vendor << 16 | device           */
+static uint32_t g_ssid;                   /* the board's, see codec_setup()  */
+static uint8_t  g_pin2;                   /* a second speaker pin, 0 = none  */
+static int      g_quirk = -1;             /* index into g_quirks, -1 = none  */
+
+/* The one amp on each output path that carries the cut, so the volume keys can
+ * move it later. Two speaker pins sharing a DAC share its amp: one entry. */
+#define HDA_MAX_VOL_AMPS 4
+static uint8_t           g_vol_node[HDA_MAX_VOL_AMPS];
+static uint32_t          g_vol_cap[HDA_MAX_VOL_AMPS];
+static int               g_vol_n;
+static volatile uint32_t g_atten_db = HDA_OUTPUT_ATTEN_DB;
+static volatile int      g_muted;
 static volatile uint32_t g_pcm_underruns;
 
 /* ── MMIO access ───────────────────────────────────────────────────────── */
@@ -149,9 +165,25 @@ static inline void irq_restore(uint64_t flags)
 
 /* ── Controller discovery and reset ────────────────────────────────────── */
 
+int hda_is_controller(uint16_t vendor_id, uint8_t class_code, uint8_t subclass)
+{
+    if (class_code != PCI_CLASS_MULTIMEDIA) {
+        return 0;
+    }
+    return subclass == PCI_SUBCLASS_AUDIO_DEV ||
+           (subclass == PCI_SUBCLASS_AUDIO && vendor_id == PCI_VENDOR_INTEL);
+}
+
 static int controller_find(void)
 {
-    g_dev = pci_find_class(PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_AUDIO_DEV);
+    g_dev = NULL;
+    for (int i = 0; i < pci_device_count(); i++) {
+        const pci_device_t *d = pci_device_at(i);
+        if (d != NULL && hda_is_controller(d->vendor_id, d->class_code, d->subclass)) {
+            g_dev = d;
+            break;
+        }
+    }
     if (g_dev == NULL) {
         return HDA_ENODEV;
     }
@@ -364,6 +396,327 @@ static int verb_get(uint8_t node, uint32_t param, uint32_t *out)
                           HDA_VERB_GET_PARAMETER | (param & 0xFF), out);
 }
 
+/* ── Output routing ────────────────────────────────────────────────────── */
+
+uint32_t hda_output_gain_at(uint32_t amp_cap, uint32_t atten_db)
+{
+    uint32_t cut = (atten_db * 4u + HDA_AMPCAP_STEP_QDB(amp_cap) / 2u)
+                   / HDA_AMPCAP_STEP_QDB(amp_cap);
+    uint32_t zero_db = HDA_AMPCAP_OFFSET(amp_cap);
+    return cut >= zero_db ? 0 : zero_db - cut;
+}
+
+uint32_t hda_output_gain(uint32_t amp_cap)
+{
+    return hda_output_gain_at(amp_cap, HDA_OUTPUT_ATTEN_DB);
+}
+
+/* ── Board fixes ───────────────────────────────────────────────────────── */
+
+/*
+ * The bass speaker amps on these Yogas sit behind Realtek's vendor
+ * coefficients on node 0x20: pick an amp at index 0x24 (0x41 left, 0x46
+ * right), then four register writes through index 0x26, each a register,
+ * a zero, a value and 0xB020. The values are Linux's
+ * (ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK); what each register means is not
+ * public. Without them the pin plays into amps that are switched off.
+ */
+#define CI(x) (HDA_VERB_SET_COEF_INDEX | (x))
+#define PC(x) (HDA_VERB_SET_PROC_COEF | (x))
+static const uint32_t g_yoga_bass_amp_verbs[] = {
+    CI(0x24), PC(0x41),
+    CI(0x26), PC(0x0c), PC(0x00), PC(0x1a), PC(0xb020),
+    CI(0x26), PC(0x0f), PC(0x00), PC(0x42), PC(0xb020),
+    CI(0x26), PC(0x10), PC(0x00), PC(0x40), PC(0xb020),
+    CI(0x26), PC(0x02), PC(0x00), PC(0x00), PC(0xb020),
+
+    CI(0x24), PC(0x46),
+    CI(0x26), PC(0x0c), PC(0x00), PC(0x2a), PC(0xb020),
+    CI(0x26), PC(0x0f), PC(0x00), PC(0x46), PC(0xb020),
+    CI(0x26), PC(0x10), PC(0x00), PC(0x44), PC(0xb020),
+    CI(0x26), PC(0x02), PC(0x00), PC(0x00), PC(0xb020),
+};
+#undef CI
+#undef PC
+
+typedef struct {
+    uint32_t        codec_id;
+    uint32_t        ssid;
+    uint8_t         pin;        /* the pin whose Configuration Default lies */
+    uint32_t        pin_cfg;    /* what it is really wired to               */
+    uint8_t         dac;        /* the DAC its speakers should share        */
+    uint8_t         coef_node;  /* where coef_verbs go                      */
+    const uint32_t *coef_verbs;
+    uint32_t        coef_count;
+} hda_quirk_t;
+
+/*
+ * 0x90170121 is "fixed function, internal, speaker". DAC 0x02 is the one the
+ * upper speakers use and the one with a volume amp; left to itself a driver
+ * hands the bass pin a spare DAC (0x06) that has none, which is a bass that
+ * the volume cannot reach.
+ */
+static const hda_quirk_t g_quirks[] = {
+    { 0x10EC0287, 0x17AA3869, 0x17, 0x90170121, 0x02, 0x20,   /* Yoga 7 14IAL7 */
+      g_yoga_bass_amp_verbs,
+      sizeof(g_yoga_bass_amp_verbs) / sizeof(g_yoga_bass_amp_verbs[0]) },
+    { 0x10EC0287, 0x17AA3801, 0x17, 0x90170121, 0x02, 0x20,   /* Yoga 9 14IAP7 */
+      g_yoga_bass_amp_verbs,
+      sizeof(g_yoga_bass_amp_verbs) / sizeof(g_yoga_bass_amp_verbs[0]) },
+};
+#define HDA_NUM_QUIRKS ((int)(sizeof(g_quirks) / sizeof(g_quirks[0])))
+
+static int quirk_find(uint32_t codec_id, uint32_t ssid)
+{
+    for (int i = 0; i < HDA_NUM_QUIRKS; i++) {
+        if (g_quirks[i].codec_id == codec_id && g_quirks[i].ssid == ssid) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int hda_quirk_known(uint32_t codec_id, uint32_t ssid)
+{
+    return quirk_find(codec_id, ssid) >= 0;
+}
+
+uint32_t hda_quirk_pin_config(uint32_t codec_id, uint32_t ssid,
+                              uint8_t pin, uint32_t reported)
+{
+    int q = quirk_find(codec_id, ssid);
+    if (q >= 0 && g_quirks[q].pin == pin) {
+        return g_quirks[q].pin_cfg;
+    }
+    return reported;
+}
+
+/* Longest pin-to-DAC walk: pin, mixer, selector, DAC is the usual worst case,
+ * and the bound is also what stops a loop in a connection graph. */
+#define HDA_MAX_PATH 6
+#define HDA_MAX_CONN 16
+
+static uint8_t g_path[HDA_MAX_PATH];
+static uint8_t g_path_sel[HDA_MAX_PATH];   /* index of the next node in this one's list */
+static uint8_t g_path_conns[HDA_MAX_PATH]; /* how many connections this one has */
+
+/* Read a widget's connection list. Entries with the top bit set mean "every
+ * node from the previous entry up to this one". Returns how many were stored. */
+static int conn_list(uint8_t node, uint8_t *out)
+{
+    uint32_t r;
+    if (verb_get(node, HDA_PARAM_CONN_LIST_LEN, &r) != HDA_OK) {
+        return 0;
+    }
+    uint32_t len = r & 0x7F;
+    uint32_t per = (r & 0x80) ? 2u : 4u;
+    uint32_t bits = 32u / per;
+    uint32_t range_bit = 1u << (bits - 1u);
+    uint32_t id_mask = range_bit - 1u;
+
+    int n = 0;
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < len; i += per) {
+        if (hda_codec_verb(g_codec, node, HDA_VERB_GET_CONN_LIST | i, &r) != HDA_OK) {
+            return n;
+        }
+        for (uint32_t j = 0; j < per && i + j < len; j++) {
+            uint32_t e = (r >> (j * bits)) & ((1u << (bits - 1u)) | id_mask);
+            uint32_t id = e & id_mask;
+            uint32_t from = (e & range_bit) ? prev + 1u : id;
+            for (uint32_t v = from; v <= id && n < HDA_MAX_CONN; v++) {
+                out[n++] = (uint8_t)v;
+            }
+            prev = id;
+        }
+    }
+    return n;
+}
+
+/* Depth-first from a pin back to a DAC, filling g_path. `want` names the one
+ * DAC to accept, 0 for any. Returns the path's length, or 0 if this node leads
+ * to none. */
+static int path_to_dac(uint8_t node, int depth, uint8_t want)
+{
+    uint32_t caps;
+    if (depth >= HDA_MAX_PATH ||
+        verb_get(node, HDA_PARAM_AUDIO_WIDGET_CAP, &caps) != HDA_OK) {
+        return 0;
+    }
+
+    uint32_t type = HDA_WIDGET_TYPE(caps);
+    if (type == HDA_WIDGET_AUDIO_OUT) {
+        if (want != 0 && node != want) {
+            return 0;
+        }
+        g_path[depth] = node;
+        g_path_sel[depth] = 0;
+        g_path_conns[depth] = 0;
+        return depth + 1;
+    }
+    if (type != HDA_WIDGET_PIN_COMPLEX && type != HDA_WIDGET_MIXER &&
+        type != HDA_WIDGET_SELECTOR) {
+        return 0;
+    }
+
+    uint8_t conns[HDA_MAX_CONN];
+    int n = conn_list(node, conns);
+    for (int i = 0; i < n; i++) {
+        int len = path_to_dac(conns[i], depth + 1, want);
+        if (len != 0) {
+            g_path[depth] = node;
+            g_path_sel[depth] = (uint8_t)i;
+            g_path_conns[depth] = (uint8_t)n;
+            return len;
+        }
+    }
+    return 0;
+}
+
+/* Which output pin to prefer. A laptop has several, and the first is not
+ * necessarily the speaker: an unconnected one is wired to nothing at all. */
+static int pin_rank(uint32_t cfg)
+{
+    if (HDA_PINCFG_CONN(cfg) == HDA_PINCFG_CONN_NONE) {
+        return 0;
+    }
+    switch (HDA_PINCFG_DEVICE(cfg)) {
+    case HDA_PINCFG_DEV_SPEAKER:  return 4;
+    case HDA_PINCFG_DEV_LINE_OUT: return 3;
+    case HDA_PINCFG_DEV_HP_OUT:   return 2;
+    default:                      return 1;
+    }
+}
+
+/* The amp caps that apply to a widget: its own, or the function group's. */
+static uint32_t amp_caps_of(uint8_t node, uint32_t widget_caps, uint32_t param)
+{
+    uint32_t cap = 0;
+    uint8_t from = (widget_caps & HDA_WIDGET_CAP_AMP_OVERRIDE) ? node : g_afg;
+    if (verb_get(from, param, &cap) != HDA_OK) {
+        return 0;
+    }
+    return cap;
+}
+
+/* Remember an amp that carries the cut, once, for the volume keys. */
+static void vol_amp_add(uint8_t node, uint32_t cap)
+{
+    for (int i = 0; i < g_vol_n; i++) {
+        if (g_vol_node[i] == node) {
+            return;
+        }
+    }
+    if (g_vol_n < HDA_MAX_VOL_AMPS) {
+        g_vol_node[g_vol_n] = node;
+        g_vol_cap[g_vol_n] = cap;
+        g_vol_n++;
+    }
+}
+
+/* The SET_AMP_GAIN_MUTE payload for a volume amp at the current level: output,
+ * both channels, mute bit, gain. */
+static uint32_t vol_amp_payload(uint32_t cap)
+{
+    if (g_muted) {
+        return 0xB000u | 0x80u;
+    }
+    return 0xB000u | hda_output_gain_at(cap, g_atten_db);
+}
+
+/* Power, select and unmute every widget from the DAC to the pin. Amps sit at
+ * 0 dB except one, which takes the whole output cut. An amp with no gain steps
+ * is only a mute switch: it is unmuted and the cut goes on to the next one, or
+ * a path whose DAC has no amp of its own would play at full volume. */
+static void path_program(int len)
+{
+    int cut_done = 0;
+
+    /* From the DAC end, so the cut lands on the DAC's amp when it has one. */
+    for (int i = len - 1; i >= 0; i--) {
+        uint8_t node = g_path[i];
+        uint32_t caps = 0;
+
+        hda_codec_verb(g_codec, node, HDA_VERB_SET_POWER_STATE | 0x00, NULL);
+        if (verb_get(node, HDA_PARAM_AUDIO_WIDGET_CAP, &caps) != HDA_OK) {
+            continue;
+        }
+        uint32_t type = HDA_WIDGET_TYPE(caps);
+
+        /* A mixer has no selection: every input is summed, so the one in use is
+         * chosen by unmuting it instead. */
+        if (g_path_conns[i] > 1 && type != HDA_WIDGET_MIXER) {
+            hda_codec_verb(g_codec, node,
+                           HDA_VERB_SET_CONNECT_SEL | g_path_sel[i], NULL);
+        }
+        if ((caps & HDA_WIDGET_CAP_IN_AMP) && g_path_conns[i] > 0 &&
+            type != HDA_WIDGET_PIN_COMPLEX) {
+            uint32_t cap = amp_caps_of(node, caps, HDA_PARAM_IN_AMP_CAP);
+            hda_codec_verb(g_codec, node, HDA_VERB_SET_AMP_GAIN_MUTE | 0x7000u |
+                           ((uint32_t)g_path_sel[i] << 8) | HDA_AMPCAP_OFFSET(cap),
+                           NULL);
+        }
+        if (caps & HDA_WIDGET_CAP_OUT_AMP) {
+            uint32_t cap = amp_caps_of(node, caps, HDA_PARAM_OUT_AMP_CAP);
+            if (cap != 0) {
+                uint32_t payload;
+                if (!cut_done && HDA_AMPCAP_NUM_STEPS(cap) != 0) {
+                    payload = vol_amp_payload(cap);
+                    vol_amp_add(node, cap);
+                    cut_done = 1;
+                } else {
+                    payload = 0xB000u | HDA_AMPCAP_OFFSET(cap);
+                }
+                hda_codec_verb(g_codec, node,
+                               HDA_VERB_SET_AMP_GAIN_MUTE | payload, NULL);
+            }
+        }
+    }
+}
+
+/*
+ * Route one output pin and switch it on: a path to `want` if the wiring has
+ * one (0 = any DAC), else to whichever DAC it can reach. Returns the DAC used,
+ * 0 if none.
+ */
+#define HDA_MAX_PINS 16
+static uint8_t output_enable(uint8_t pin, uint32_t cfg, uint32_t pcap, uint8_t want)
+{
+    int len = want != 0 ? path_to_dac(pin, 0, want) : 0;
+    if (len == 0) {
+        len = path_to_dac(pin, 0, 0);
+    }
+    if (len == 0) {
+        return 0;
+    }
+    uint8_t dac = g_path[len - 1];
+    path_program(len);
+
+    /* Tell the converter what the controller will feed it, and which stream
+     * tag to listen on. Both halves are required: a DAC with a format but
+     * no stream tag ignores the link entirely. Two DACs on one tag both play
+     * it, which is how a second pin that cannot share a DAC still sounds. */
+    hda_codec_verb(g_codec, dac,
+                   HDA_VERB_SET_CONVERTER_FORMAT | HDA_FMT_48K_16BIT_STEREO,
+                   NULL);
+    hda_codec_verb(g_codec, dac,
+                   HDA_VERB_SET_STREAM_CHANNEL | (HDA_STREAM_TAG << 4) | 0,
+                   NULL);
+
+    hda_codec_verb(g_codec, pin,
+                   HDA_VERB_SET_PIN_WIDGET_CONTROL | HDA_PIN_CTL_OUT_ENABLE |
+                   (HDA_PINCFG_DEVICE(cfg) == HDA_PINCFG_DEV_HP_OUT
+                        ? HDA_PIN_CTL_HP_ENABLE : 0u),
+                   NULL);
+    /* External amplifier power-down is active-low on the pins that have
+     * it; without this a laptop's speakers stay silent while every
+     * register reads correct. */
+    if (pcap & HDA_PINCAP_EAPD) {
+        hda_codec_verb(g_codec, pin, HDA_VERB_SET_EAPD_BTL | 0x02, NULL);
+    }
+    return dac;
+}
+
 static int codec_setup(void)
 {
     uint32_t r;
@@ -396,82 +749,95 @@ static int codec_setup(void)
     int w_start = (int)((r >> 16) & 0xFF);
     int w_count = (int)(r & 0xFF);
 
-    g_dac = 0;
-    g_pin = 0;
-    uint32_t pin_caps = 0;
-    for (int n = w_start; n < w_start + w_count && n < 256; n++) {
-        uint32_t caps;
-        if (verb_get((uint8_t)n, HDA_PARAM_AUDIO_WIDGET_CAP, &caps) != HDA_OK) {
+    /* Power the function group up before asking it for anything that depends
+     * on it: a codec parked in D3 accepts the verbs and produces no sound. */
+    hda_codec_verb(g_codec, g_afg, HDA_VERB_SET_POWER_STATE | 0x00, NULL);
+
+    /* Which board this is, for the fixes some need. The codec's own subsystem
+     * id is what Lenovo fills in; the controller's PCI one is the fallback. */
+    g_codec_id = 0;
+    g_ssid = 0;
+    (void)verb_get(0, HDA_PARAM_VENDOR_ID, &g_codec_id);
+    (void)hda_codec_verb(g_codec, g_afg, HDA_VERB_GET_SUBSYSTEM_ID, &g_ssid);
+    g_quirk = quirk_find(g_codec_id, g_ssid);
+    if (g_quirk < 0 && g_dev != NULL) {
+        uint32_t r2c = pci_config_read32(g_dev->bus, g_dev->device,
+                                         g_dev->function, 0x2C);
+        uint32_t pci_ssid = (r2c << 16) | (r2c >> 16);   /* vendor << 16 | device */
+        if (quirk_find(g_codec_id, pci_ssid) >= 0) {
+            g_ssid = pci_ssid;
+            g_quirk = quirk_find(g_codec_id, pci_ssid);
+        }
+    }
+    uint8_t want_dac = g_quirk >= 0 ? g_quirks[g_quirk].dac : 0;
+
+    /* Every output pin, with the configuration a board fix may correct. */
+    uint8_t  pins[HDA_MAX_PINS];
+    uint32_t cfgs[HDA_MAX_PINS];
+    uint32_t pcaps[HDA_MAX_PINS];
+    int npins = 0;
+    for (int n = w_start; n < w_start + w_count && n < 256 && npins < HDA_MAX_PINS; n++) {
+        uint32_t caps, pcap, cfg = 0;
+        if (verb_get((uint8_t)n, HDA_PARAM_AUDIO_WIDGET_CAP, &caps) != HDA_OK ||
+            HDA_WIDGET_TYPE(caps) != HDA_WIDGET_PIN_COMPLEX ||
+            verb_get((uint8_t)n, HDA_PARAM_PIN_CAP, &pcap) != HDA_OK ||
+            !(pcap & HDA_PINCAP_OUTPUT)) {
             continue;
         }
-        uint32_t type = HDA_WIDGET_TYPE(caps);
-        if (type == HDA_WIDGET_AUDIO_OUT && g_dac == 0) {
-            g_dac = (uint8_t)n;
-        } else if (type == HDA_WIDGET_PIN_COMPLEX && g_pin == 0) {
-            uint32_t pcap;
-            if (verb_get((uint8_t)n, HDA_PARAM_PIN_CAP, &pcap) == HDA_OK &&
-                (pcap & HDA_PINCAP_OUTPUT)) {
-                g_pin = (uint8_t)n;
-                pin_caps = caps;
+        (void)hda_codec_verb(g_codec, (uint8_t)n, HDA_VERB_GET_CONFIG_DEFAULT, &cfg);
+        pins[npins]  = (uint8_t)n;
+        cfgs[npins]  = hda_quirk_pin_config(g_codec_id, g_ssid, (uint8_t)n, cfg);
+        pcaps[npins] = pcap;
+        npins++;
+    }
+
+    /* The best-ranked output pin that actually has a path to a DAC. */
+    g_dac = 0;
+    g_pin = 0;
+    g_pin2 = 0;
+    g_pin_cfg = 0;
+    g_vol_n = 0;
+    int best = -1;
+    int best_rank = 0;
+    for (int i = 0; i < npins; i++) {
+        int rank = pin_rank(cfgs[i]);
+        if (rank > best_rank && path_to_dac(pins[i], 0, 0) != 0) {
+            best_rank = rank;
+            best = i;
+        }
+    }
+    if (best < 0) {
+        return HDA_ENOOUT;
+    }
+    g_pin = pins[best];
+    g_pin_cfg = cfgs[best];
+    g_dac = output_enable(g_pin, g_pin_cfg, pcaps[best], want_dac);
+
+    /*
+     * Then every other pin of the same kind: a laptop's speakers are often two
+     * pins, upper and bass, and one alone sounds thin. They share the first
+     * pin's DAC where the wiring allows, so one amp sets the volume of both and
+     * one stream feeds both. Only built-in speakers: a headphone jack must not
+     * also play just because a speaker does.
+     */
+    if (HDA_PINCFG_DEVICE(g_pin_cfg) == HDA_PINCFG_DEV_SPEAKER) {
+        for (int i = 0; i < npins; i++) {
+            if (i == best || pin_rank(cfgs[i]) == 0 ||
+                HDA_PINCFG_DEVICE(cfgs[i]) != HDA_PINCFG_DEV_SPEAKER) {
+                continue;
+            }
+            if (output_enable(pins[i], cfgs[i], pcaps[i], g_dac) != 0 && g_pin2 == 0) {
+                g_pin2 = pins[i];
             }
         }
     }
-    if (g_dac == 0) {
-        return HDA_ENOOUT;
-    }
 
-    /* Power the function group and the widgets up before configuring them:
-     * a codec parked in D3 accepts the verbs and produces no sound. */
-    hda_codec_verb(g_codec, g_afg, HDA_VERB_SET_POWER_STATE | 0x00, NULL);
-    hda_codec_verb(g_codec, g_dac, HDA_VERB_SET_POWER_STATE | 0x00, NULL);
-    if (g_pin) {
-        hda_codec_verb(g_codec, g_pin, HDA_VERB_SET_POWER_STATE | 0x00, NULL);
-    }
-
-    /* Tell the converter what the controller will feed it, and which stream
-     * tag to listen on. Both halves are required: a DAC with a format but
-     * no stream tag ignores the link entirely. */
-    hda_codec_verb(g_codec, g_dac,
-                   HDA_VERB_SET_CONVERTER_FORMAT | HDA_FMT_48K_16BIT_STEREO,
-                   NULL);
-    hda_codec_verb(g_codec, g_dac,
-                   HDA_VERB_SET_STREAM_CHANNEL | (HDA_STREAM_TAG << 4) | 0,
-                   NULL);
-
-    /*
-     * Unmute. The amp payload is: bit 15 "set output amp", bit 13/12
-     * "left/right", bit 7 mute, bits 6:0 gain. The gain is the widget's own
-     * maximum, read from OUT_AMP_CAP, because a hardcoded value is either
-     * inaudible or clipped depending on the codec -- and it is the *step
-     * count* field that says what the maximum is (see HDA_AMPCAP_NUM_STEPS;
-     * taking the step-size field next to it instead sets a gain of 3 out of
-     * 74 on QEMU, which plays ~28 dB down and sounds like silence). A widget
-     * that advertises no output amp is skipped rather than sent a verb it
-     * will ignore.
-     */
-    for (int which = 0; which < 2; which++) {
-        uint8_t node = (which == 0) ? g_dac : g_pin;
-        if (node == 0) {
-            continue;
-        }
-        uint32_t cap;
-        if (verb_get(node, HDA_PARAM_OUT_AMP_CAP, &cap) != HDA_OK || cap == 0) {
-            continue;
-        }
-        uint32_t gain = HDA_AMPCAP_NUM_STEPS(cap);
-        hda_codec_verb(g_codec, node,
-                       HDA_VERB_SET_AMP_GAIN_MUTE | 0xB000u | gain, NULL);
-    }
-
-    if (g_pin != 0) {
-        hda_codec_verb(g_codec, g_pin,
-                       HDA_VERB_SET_PIN_WIDGET_CONTROL | HDA_PIN_CTL_OUT_ENABLE,
-                       NULL);
-        /* External amplifier power-down is active-low on the pins that have
-         * it; without this a laptop's speakers stay silent while every
-         * register reads correct. */
-        if (pin_caps & HDA_WIDGET_CAP_EAPD) {
-            hda_codec_verb(g_codec, g_pin, HDA_VERB_SET_EAPD_BTL | 0x02, NULL);
+    /* The board's own amp sequence goes last, once its pins are powered and
+     * routed: it switches on amps that sit behind them. */
+    if (g_quirk >= 0) {
+        const hda_quirk_t *q = &g_quirks[g_quirk];
+        for (uint32_t i = 0; i < q->coef_count; i++) {
+            hda_codec_verb(g_codec, q->coef_node, q->coef_verbs[i], NULL);
         }
     }
 
@@ -908,6 +1274,7 @@ void hda_irq_handler(void)
                 uint32_t before = g_pcm_refills;
 
                 pcm_refill();
+                g_pcm_last_refill_ms = g_tick_ms;
                 pcm_prof_irq(g_pcm_refills - before);
             }
         }
@@ -1062,6 +1429,8 @@ uint32_t hda_tone_hz(void)
 
 int hda_pcm_start(void)
 {
+    g_pcm_last_refill_ms = g_tick_ms;
+
     if (!g_present || g_buf == NULL) {
         return HDA_ENODEV;
     }
@@ -1157,6 +1526,21 @@ void hda_tick(uint32_t now_ms)
         g_playing = 0;
         g_timed = 0;
     }
+
+    /*
+     * The stream must not depend on INTx arriving. The PCI Interrupt Line
+     * register is firmware's note about an 8259 routing a UEFI machine may never
+     * have set up, so a line can look valid and still never fire. An entry is
+     * ~21 ms and the buffer holds 16, so this much silence from the IRQ still
+     * leaves most of the buffer ahead of the read head. A healthy IRQ keeps
+     * resetting the clock, so this never runs and the render stays in its handler.
+     */
+    g_tick_ms = now_ms;
+    if (g_streaming &&
+        (uint32_t)(now_ms - g_pcm_last_refill_ms) >= HDA_PCM_POLL_MS) {
+        pcm_refill();
+        g_pcm_last_refill_ms = now_ms;
+    }
 }
 
 /* ── Introspection ─────────────────────────────────────────────────────── */
@@ -1179,6 +1563,65 @@ uint8_t  hda_dac_node(void)   { return g_dac; }
 uint8_t  hda_pin_node(void)   { return g_pin; }
 uint8_t  hda_stream_index(void) { return g_stream; }
 uint8_t  hda_irq_line(void)   { return g_irq_line; }
+uint32_t hda_pin_config(void) { return g_pin_cfg; }
+uint32_t hda_codec_vendor(void) { return g_present ? g_codec_id : 0; }
+uint32_t hda_codec_ssid(void)   { return g_present ? g_ssid : 0; }
+uint8_t  hda_pin2_node(void)    { return g_pin2; }
+int      hda_board_quirk(void)  { return g_present && g_quirk >= 0; }
+
+/* ── Master volume ─────────────────────────────────────────────────────── */
+
+static void volume_apply(void)
+{
+    if (!g_present) {
+        return;
+    }
+    for (int i = 0; i < g_vol_n; i++) {
+        hda_codec_verb(g_codec, g_vol_node[i],
+                       HDA_VERB_SET_AMP_GAIN_MUTE | vol_amp_payload(g_vol_cap[i]),
+                       NULL);
+    }
+}
+
+void hda_volume_step(int louder)
+{
+    uint32_t a = g_atten_db;
+    if (louder) {
+        a = a > HDA_VOLUME_STEP_DB ? a - HDA_VOLUME_STEP_DB : 0;
+    } else {
+        a += HDA_VOLUME_STEP_DB;
+        if (a > HDA_VOLUME_MAX_ATTEN_DB) {
+            a = HDA_VOLUME_MAX_ATTEN_DB;
+        }
+    }
+    /* Either key unmutes, as it does on every OS: pressing volume and hearing
+     * nothing reads as broken. */
+    g_atten_db = a;
+    g_muted = 0;
+    volume_apply();
+}
+
+void hda_volume_mute_toggle(void)
+{
+    g_muted = !g_muted;
+    volume_apply();
+}
+
+uint32_t hda_volume_atten_db(void) { return g_atten_db; }
+int      hda_volume_muted(void)    { return g_muted; }
+
+#ifdef TESTING
+void hda_test_set_irq_enabled(int on)
+{
+    static uint32_t saved;
+    if (!on) {
+        saved = mmio_r32(HDA_REG_INTCTL);
+        mmio_w32(HDA_REG_INTCTL, 0);
+    } else {
+        mmio_w32(HDA_REG_INTCTL, saved);
+    }
+}
+#endif
 
 uint64_t hda_corb_phys(void) { return (uint64_t)(uintptr_t)g_corb; }
 uint64_t hda_rirb_phys(void) { return (uint64_t)(uintptr_t)g_rirb; }

@@ -145,4 +145,9 @@ void fb_compositor_service(void) {
      * making it preemptible too would need context_switch_request() itself
      * to be reentrancy-safe first, which it isn't yet. */
     fb_compositor_tick();
+
+    /* The aperture is write-combining (src/vmm.h's VMM_WC): drain the
+     * combining buffers so the frame's tail is on screen now rather than
+     * whenever the next store evicts it. */
+    __asm__ volatile ("sfence" ::: "memory");
 }

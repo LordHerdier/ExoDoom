@@ -18,6 +18,7 @@
 #define MSR_IA32_STAR   0xC0000081u  /* syscall/sysret segment selectors   */
 #define MSR_IA32_LSTAR  0xC0000082u  /* 64-bit syscall entry RIP           */
 #define MSR_IA32_FMASK  0xC0000084u  /* RFLAGS bits cleared on syscall     */
+#define MSR_IA32_PAT    0x00000277u  /* page attribute table, 8 type bytes  */
 
 /* IA32_EFER bits.  LME is already set by src/boot.s before it enables
  * paging — anything writing EFER must read-modify-write to preserve it. */

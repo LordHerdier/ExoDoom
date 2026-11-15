@@ -90,6 +90,7 @@ void suite_doom_net_tests(CU_pSuite s);
 void suite_syscall_stat_tests(CU_pSuite s);
 void suite_ata_tests(CU_pSuite s);
 void suite_blkdev_tests(CU_pSuite s);
+void suite_ramdisk_tests(CU_pSuite s);
 void suite_syscall_disk_tests(CU_pSuite s);
 void suite_disk_binding_tests(CU_pSuite s);
 void suite_exofs_tests(CU_pSuite s);
@@ -629,6 +630,9 @@ int run_tests(void)
      * (SCRUM-244). */
     s = CU_add_suite("blkdev", NULL, NULL);
     suite_blkdev_tests(s);
+
+    s = CU_add_suite("ramdisk", NULL, NULL);
+    suite_ramdisk_tests(s);
 
     s = CU_add_suite("syscall_disk", syscall_disk_suite_init,
                      syscall_disk_suite_cleanup);

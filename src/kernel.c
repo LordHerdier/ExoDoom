@@ -17,6 +17,7 @@
 #include "ps2.h"
 #include "ps2_mouse.h"
 #include "ata.h"
+#include "ramdisk.h"
 #include "pci.h"
 #include "hda.h"
 #include "sleep.h"
@@ -183,6 +184,44 @@ static void boot_sanity_check(fb_console_t *con) {
 static void log_pic_pit_ready(fb_console_t *con) {
     klog(con, 0, "PIC remapped (IRQs -> vectors 0x20-0x2F)");
     klog(con, 0, "PIT initialized at 1000 Hz (IRQ0 -> vector 0x20)");
+}
+
+// What the audio driver found, for the screen. A laptop has no COM1, so without
+// this the serial lines from hda_init() go nowhere and "no sound" cannot be told
+// apart from "the wrong pin". A failure names every class 04 function, since the
+// class is the first thing a real machine does differently.
+static void log_audio_status(fb_console_t *con, int hda_rc) {
+    log_prefix(con, 0);
+    fbcon_write(con, "Audio rc=");
+    fbcon_write_hex64(con, (uint64_t)(int64_t)hda_rc);
+    for (int i = 0; i < pci_device_count(); i++) {
+        const pci_device_t *d = pci_device_at(i);
+        if (d != NULL && d->class_code == PCI_CLASS_MULTIMEDIA) {
+            fbcon_write(con, " pci=");
+            fbcon_write_hex64(con, ((uint64_t)d->vendor_id << 32) |
+                                   ((uint64_t)d->device_id << 16) | d->subclass);
+        }
+    }
+    fbcon_write(con, "\n");
+    if (hda_rc == HDA_OK) {
+        log_prefix(con, 0);
+        fbcon_write(con, "codec=");
+        fbcon_write_hex64(con, hda_codec_vendor());
+        fbcon_write(con, " ssid=");
+        fbcon_write_hex64(con, hda_codec_ssid());
+        fbcon_write(con, hda_board_quirk() ? " fix=yes" : " fix=no");
+        fbcon_write(con, " dac=");
+        fbcon_write_u32(con, hda_dac_node());
+        fbcon_write(con, " pin=");
+        fbcon_write_u32(con, hda_pin_node());
+        fbcon_write(con, " pin2=");
+        fbcon_write_u32(con, hda_pin2_node());
+        fbcon_write(con, " cfg=");
+        fbcon_write_hex64(con, hda_pin_config());
+        fbcon_write(con, " irq=");
+        fbcon_write_u32(con, hda_irq_line());
+        fbcon_write(con, "\n");
+    }
 }
 
 // ── Kernel entry ──────────────────────────────────────────────────────────
@@ -446,6 +485,19 @@ void kernel_main(void *mb2_info_ptr) {
     serial_print_hex64((uint64_t)ata_ndevs);
     serial_print("\n");
 
+    // ── RAM disk ─────────────────────────────────────────────────────────
+    // src/grub-usb.cfg's disk image, for a machine with no disk this kernel
+    // can drive. After ata_register_blkdevs() because a real system disk wins
+    // (src/ramdisk.h). No module is the ordinary case, not a failure.
+    int ram_rc = ramdisk_init(mb);
+    if (ram_rc == RAMDISK_OK) {
+        serial_print("ramdisk: system disk is the GRUB module\n");
+    } else if (ram_rc != RAMDISK_ENODEV) {
+        serial_print("ramdisk: module not used (rc=");
+        serial_print_hex64((uint64_t)(int64_t)ram_rc);
+        serial_print(")\n");
+    }
+
     // ── USB: UHCI + HID boot keyboards (SCRUM-198) ───────────────────────
     // After pci_init() (it walks the PCI table for class 0x0C03) and
     // page_alloc_init() (frame lists, QHs and TDs are alloc_page() pages).
@@ -644,6 +696,26 @@ void kernel_main(void *mb2_info_ptr) {
     __asm__ volatile ("sti");
     klog(&con, 0, "Interrupts enabled (STI)");
 
+    // ── Timebase (src/pit.c) ─────────────────────────────────────────────
+    // Needs IRQ0 running, so after the sti; ahead of the shell so every
+    // program sees one clock. On real hardware the compositor's framebuffer
+    // copy can hold interrupts off long enough to swallow PIT edges, which
+    // slows a tick-counted clock and Doom with it.
+    {
+        uint32_t tsc_khz = pit_calibrate_tsc();
+        serial_print("timebase: tsc_khz=");
+        serial_print_hex64((uint64_t)tsc_khz);
+        serial_print(tsc_khz != 0 ? " (invariant TSC)\n" : " (PIT ticks)\n");
+        log_prefix(&con, kernel_get_ticks_ms());
+        if (tsc_khz != 0) {
+            fbcon_write(&con, "Timebase: invariant TSC at ");
+            fbcon_write_u32(&con, tsc_khz / 1000u);
+            fbcon_write(&con, " MHz\n");
+        } else {
+            fbcon_write(&con, "Timebase: PIT tick count (no invariant TSC)\n");
+        }
+    }
+
     // ── Shell LibOS launch (SCRUM-110, refactored by SCRUM-178) ─────────
     // The first real LibOS this kernel launches on a normal boot, replacing
     // the kernel-mode keyboard loop that used to sit here. Goes through the
@@ -665,6 +737,18 @@ void kernel_main(void *mb2_info_ptr) {
     // instead; nothing depends on the shell's id being PAGE_OWNER_LIBOS
     // specifically any more, now that it is a real context_t row reached
     // through context_current() rather than a hardcoded constant.
+    // A RAM disk means real hardware (src/ramdisk.h), where this screen is the
+    // only diagnostic there is and the shell is about to clear it. Hold it long
+    // enough to photograph. The spin bound is for a PIT that never ticks.
+    if (ram_rc == RAMDISK_OK) {
+        log_audio_status(&con, hda_rc);
+        uint32_t hold_from = kernel_get_ticks_ms();
+        for (uint64_t spin = 0; spin < 8000000000ull &&
+             kernel_get_ticks_ms() - hold_from < 8000u; spin++) {
+            __asm__ volatile ("pause");
+        }
+    }
+
     klog(&con, kernel_get_ticks_ms(), "Launching shell LibOS...");
 
     page_owner_t shell_id;

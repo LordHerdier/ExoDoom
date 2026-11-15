@@ -285,11 +285,15 @@ the owned variants.)
 `page_alloc_init()` must be called after both `mmap_init()` and `memory_init()`:
 
 1. Walk the mmap regions: for **every** `MULTIBOOT_MMAP_AVAILABLE` region
-   above 1 MB (not just the first — SCRUM-158), `kmalloc` that region its own
-   bitmap and owner table, up to `MAX_PAGE_REGIONS` regions (32 mmap regions
-   is the ceiling `mmap.h` itself enforces; extras beyond `MAX_PAGE_REGIONS`
-   are logged and skipped, not fatal). Each bitmap starts fully zeroed
-   (free); nothing is pre-marked used region-wide.
+   above 1 MB (not just the first — SCRUM-158), give that region its own
+   bitmap and owner table, up to `MAX_PAGE_REGIONS` regions (extras are logged
+   and skipped, not fatal). `boot_carve()` places them in usable RAM below the
+   boot map's 4 GiB, clear of the kernel, the multiboot info, every module and
+   each other. They are not bump-allocated behind the kernel: on a UEFI map the
+   first usable region can end a few MiB past it (0x800000 under OVMF), and at
+   16 GiB the owner table alone is 8 MiB, which ran over the ACPI NVS behind
+   it. Each bitmap starts fully zeroed (free); nothing is pre-marked used
+   region-wide.
 2. Re-mark as used: all pages covered by the kernel image (`_load_start` →
    `_bss_end`) and the bump allocator pool (up to `memory_base_address()`) —
    both inside the first registered region — the multiboot info struct, and
@@ -339,10 +343,9 @@ static page_owner_t* owners;        // owners[i] tags page i
 #define PAGE_OWNER_ID_MASK 0x7FFF   // the owner id is the low 15 bits
 ```
 
-- The table is `kmalloc`'d right after the bitmap in `page_alloc_init` and
-  zero-initialised to `PAGE_OWNER_FREE`. Its own backing lives below
-  `memory_base_address()`, so it falls inside the reserved range and is tagged
-  `KERNEL` — it is never handed out.
+- The table is carved right after the bitmap in `page_alloc_init` and
+  zero-initialised to `PAGE_OWNER_FREE`. Its own backing is reserved and tagged
+  `KERNEL` like the kernel image — it is never handed out.
 - `reserve_region` stamps every page it marks used as `PAGE_OWNER_KERNEL`
   (kernel image, bump pool, WAD module), keeping the bit and the tag in step.
 - `alloc_page_owned(owner)` sets the free bit **and** stamps `owner`.
@@ -444,10 +447,9 @@ the kernel-internal heap (Sprint 3) — distinct from the LibOS-side heap in
 §8 below, which is Sprint 4 and backed by the `exo_page_alloc` syscall instead
 of a direct PMM call.
 
-`kmalloc()`'s original bump-pointer behavior (§5) is still used for the two
-allocations `page_alloc_init()` makes to bootstrap the PMM itself (the bitmap
-and the owner table) — the heap can't serve those because it depends on
-`alloc_page()`, which isn't usable until that bootstrap finishes. Once
+`kmalloc()`'s original bump-pointer behavior (§5) remains for any call made
+before the PMM is up, since the heap depends on `alloc_page()`. A normal boot
+makes none: `page_alloc_init()` places its own bitmap and owner table. Once
 `page_alloc_is_live()` is true, `kmalloc()` hands off to `heap_alloc()`
 instead, and `kfree()`/`krealloc()` become available. A pointer into the bump
 region is permanent kernel infrastructure and is refused by `kfree`/`krealloc`

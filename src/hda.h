@@ -166,6 +166,16 @@
 #define HDA_VERB_SET_PIN_WIDGET_CONTROL   0x70700
 #define HDA_VERB_SET_EAPD_BTL             0x70C00
 #define HDA_VERB_SET_POWER_STATE          0x70500
+#define HDA_VERB_SET_CONNECT_SEL          0x70100
+#define HDA_VERB_GET_CONN_LIST            0xF0200  /* payload: start index   */
+#define HDA_VERB_GET_CONFIG_DEFAULT       0xF1C00
+/* The board's subsystem id (vendor << 16 | device), asked of the function
+ * group. It names the laptop, where the codec id names only the chip. */
+#define HDA_VERB_GET_SUBSYSTEM_ID         0xF2000
+/* Vendor processing coefficients: two 4-bit verbs with 16-bit payloads. Select
+ * an index, then write its value; Realtek drives its speaker amps this way. */
+#define HDA_VERB_SET_COEF_INDEX           0x50000
+#define HDA_VERB_SET_PROC_COEF            0x40000
 
 /* GET_PARAMETER parameter ids. */
 #define HDA_PARAM_VENDOR_ID     0x00
@@ -173,6 +183,8 @@
 #define HDA_PARAM_FUNC_TYPE     0x05  /* 7:0 function group type             */
 #define HDA_PARAM_AUDIO_WIDGET_CAP 0x09
 #define HDA_PARAM_PIN_CAP       0x0C
+#define HDA_PARAM_IN_AMP_CAP    0x0D
+#define HDA_PARAM_CONN_LIST_LEN 0x0E  /* 6:0 entries, bit 7 long form        */
 #define HDA_PARAM_OUT_AMP_CAP   0x12
 
 /*
@@ -184,16 +196,91 @@
  * the tone about 28 dB down: audible on a scope, inaudible on a speaker.
  */
 #define HDA_AMPCAP_NUM_STEPS(c) (((c) >> 8) & 0x7F)
+#define HDA_AMPCAP_OFFSET(c)    ((c) & 0x7F)
+/* The step size, in quarter-dB units. The field holds one less than that. */
+#define HDA_AMPCAP_STEP_QDB(c)  ((((c) >> 16) & 0x7F) + 1u)
+
+/*
+ * How far below the amp's 0 dB point output starts. Doom's sliders only scale
+ * samples below whatever this leaves. Tuned by ear on the Yoga 7 with its bass
+ * speakers playing: 12 dB was too loud, 16 dB still loud, and 24 dB is about
+ * 40% quieter than 16 to the ear (loudness halves every ~10 dB).
+ * A DAC with no amp of its own takes the cut at the next amp along the path,
+ * so it is applied once however long the path. The keyboard's volume keys
+ * move it from there (hda_volume_step()); it must stay a multiple of
+ * HDA_VOLUME_STEP_DB so stepping back lands on it.
+ */
+#define HDA_OUTPUT_ATTEN_DB     24u
+
+/* The gain index that puts an amp with these caps HDA_OUTPUT_ATTEN_DB below its
+ * 0 dB point, or 0 if its range does not reach that far down. */
+uint32_t hda_output_gain(uint32_t amp_cap);
+/* The same for any cut. */
+uint32_t hda_output_gain_at(uint32_t amp_cap, uint32_t atten_db);
+
+/*
+ * Master volume. With no OS underneath, nothing else answers a laptop's volume
+ * keys, so the PS/2 decoder hands them here (src/ps2.c). Each step moves the
+ * cut on every output path's volume amp; the mute toggles the same amps'
+ * mute bits. Both are no-ops until hda_init() has found a codec, and safe from
+ * interrupt context: hda_codec_verb() masks interrupts around each verb.
+ */
+/* A step divides HDA_OUTPUT_ATTEN_DB and the floor, so stepping back always
+ * lands on the level the machine booted at. */
+#define HDA_VOLUME_STEP_DB      2u
+#define HDA_VOLUME_MAX_ATTEN_DB 44u
+void     hda_volume_step(int louder);   /* nonzero: quieter cut, else deeper */
+void     hda_volume_mute_toggle(void);
+uint32_t hda_volume_atten_db(void);     /* current cut below 0 dB           */
+int      hda_volume_muted(void);
+
+/*
+ * Boards whose codec misreports its speakers. Some Lenovo Yogas (ALC287) wire
+ * the bass speakers to pin 0x17 and leave its Configuration Default saying
+ * "not connected", so a driver that believes it plays only the small upper
+ * speakers: thin, and quieter than it should be. Linux carries the same fix
+ * as ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK_PIN. Returns the configuration this
+ * driver should use for `pin` on that board: the override where there is one,
+ * otherwise `reported`.
+ */
+uint32_t hda_quirk_pin_config(uint32_t codec_id, uint32_t ssid,
+                              uint8_t pin, uint32_t reported);
+/* Whether (codec_id, ssid) is a board with such a fix. */
+int hda_quirk_known(uint32_t codec_id, uint32_t ssid);
+
+/* Whether a PCI function is an HD Audio controller this driver can drive. Class
+ * 0403 says so outright. Intel also reports its controllers as 0401 when the
+ * audio DSP is enabled, which firmware does on laptops with digital microphones;
+ * the HDA registers and codec link are still there at BAR0 without the DSP. 0401
+ * from anyone else is not HDA, so it takes the vendor check as well. */
+int hda_is_controller(uint16_t vendor_id, uint8_t class_code, uint8_t subclass);
 
 #define HDA_FUNC_TYPE_AUDIO     0x01
 
 #define HDA_WIDGET_TYPE(caps)   (((caps) >> 20) & 0xF)
 #define HDA_WIDGET_AUDIO_OUT    0x0
+#define HDA_WIDGET_MIXER        0x2
+#define HDA_WIDGET_SELECTOR     0x3
 #define HDA_WIDGET_PIN_COMPLEX  0x4
-#define HDA_WIDGET_CAP_EAPD     (1u << 16)
+#define HDA_WIDGET_CAP_IN_AMP   (1u << 1)
+#define HDA_WIDGET_CAP_OUT_AMP  (1u << 2)
+/* Amp caps are read from the widget only if it says so; otherwise they are the
+ * function group's. QEMU's widgets all override, real codecs' often do not. */
+#define HDA_WIDGET_CAP_AMP_OVERRIDE (1u << 3)
 
 #define HDA_PINCAP_OUTPUT       (1u << 4)
+#define HDA_PINCAP_EAPD         (1u << 16)
 #define HDA_PIN_CTL_OUT_ENABLE  0x40
+#define HDA_PIN_CTL_HP_ENABLE   0x80
+
+/* Configuration Default: what the board's maker says a pin is wired to. */
+#define HDA_PINCFG_CONN(c)      (((c) >> 30) & 0x3)
+#define HDA_PINCFG_CONN_NONE    0x1
+#define HDA_PINCFG_CONN_FIXED   0x2   /* built in: a laptop's own speakers */
+#define HDA_PINCFG_DEVICE(c)    (((c) >> 20) & 0xF)
+#define HDA_PINCFG_DEV_LINE_OUT 0x0
+#define HDA_PINCFG_DEV_SPEAKER  0x1
+#define HDA_PINCFG_DEV_HP_OUT   0x2
 
 /* ── Tone generation ───────────────────────────────────────────────────── */
 /* 16 pages = 64 KiB = 16384 stereo frames = ~341 ms at 48 kHz. The BDL
@@ -337,6 +424,15 @@ int hda_pcm_is_streaming(void);
  * completion interrupt is really driving the mixer. */
 uint32_t hda_pcm_refills(void);
 
+/* hda_tick() takes over the refill after this long without one. */
+#define HDA_PCM_POLL_MS 32u
+
+#ifdef TESTING
+/* Stop the controller raising interrupts, as a machine whose INTx is never routed
+ * does, and put them back. */
+void hda_test_set_irq_enabled(int on);
+#endif
+
 /*
  * How many FIFO errors the stream has reported since hda_pcm_start().
  *
@@ -392,6 +488,11 @@ uint64_t hda_bar_base(void);        /* BAR 0's physical/virtual base        */
 uint8_t  hda_codec_addr(void);      /* the codec address that answered      */
 uint8_t  hda_dac_node(void);        /* the output converter widget, 0 = none */
 uint8_t  hda_pin_node(void);        /* the output pin widget, 0 = none      */
+uint32_t hda_pin_config(void);      /* that pin's Configuration Default      */
+uint32_t hda_codec_vendor(void);    /* the codec's vendor/device id          */
+uint32_t hda_codec_ssid(void);      /* the board's subsystem id              */
+uint8_t  hda_pin2_node(void);       /* a second speaker pin driven, 0 = none */
+int      hda_board_quirk(void);     /* 1 if a board fix was applied          */
 uint8_t  hda_stream_index(void);    /* descriptor index = GCAP.ISS          */
 uint8_t  hda_irq_line(void);        /* 8259 IRQ from PCI Interrupt Line     */
 uint64_t hda_corb_phys(void);
